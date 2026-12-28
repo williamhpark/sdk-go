@@ -52,6 +52,7 @@ type GRPCBroker struct {
 	heartbeatDisabled      bool
 	eventQueueSize         int
 	heartbeatQueueSize     int
+	sendTimeout            time.Duration
 	mu                     sync.RWMutex
 }
 
@@ -64,6 +65,7 @@ func NewGRPCBroker(opts *BrokerOptions) *GRPCBroker {
 		heartbeatDisabled:      opts.HeartbeatDisabled,
 		eventQueueSize:         opts.EventQueueSize,
 		heartbeatQueueSize:     opts.HeartbeatQueueSize,
+		sendTimeout:            defaultSendTimeout,
 		mu:                     sync.RWMutex{},
 	}
 	// zero (e.g. a struct literal without the queue sizes) keeps the previous fixed sizes
@@ -227,6 +229,8 @@ func (bkr *GRPCBroker) Subscribe(subReq *pbv1.SubscriptionRequest, subServer pbv
 		// send the cloudevent to the subscriber
 		klog.FromContext(handlerCtx).V(4).Info("sending the event to spec subscribers",
 			"subID", subID, "eventType", evt.Type(), "extensions", evt.Extensions())
+		timer := time.NewTimer(bkr.sendTimeout)
+		defer timer.Stop()
 		select {
 		case eventCh <- pbEvt:
 		case <-subCtx.Done():
@@ -235,6 +239,14 @@ func (bkr *GRPCBroker) Subscribe(subReq *pbv1.SubscriptionRequest, subServer pbv
 			// - The client closed the connection or canceled the stream.
 			// - The server closed the stream, potentially due to a shutdown.
 			// No error is returned here because the stream closure is expected.
+			return nil
+		case <-timer.C:
+			// Dropping only this event would leave the agent out of date without it knowing.
+			// Ending the stream makes the agent reconnect and resync.
+			select {
+			case sendErrCh <- status.Error(codes.Unavailable, "subscriber is not receiving events"):
+			default:
+			}
 			return nil
 		}
 
@@ -419,9 +431,6 @@ func (bkr *GRPCBroker) HandleEvent(ctx context.Context, evt *cloudevents.Event) 
 		return fmt.Errorf("event is nil")
 	}
 
-	bkr.mu.RLock()
-	defer bkr.mu.RUnlock()
-
 	eventType, err := types.ParseCloudEventsType(evt.Type())
 	if err != nil {
 		return err
@@ -434,18 +443,28 @@ func (bkr *GRPCBroker) HandleEvent(ctx context.Context, evt *cloudevents.Event) 
 	}
 	clusterName := fmt.Sprintf("%s", clusterNameValue)
 
-	for subID, subscriber := range bkr.subscribers {
-		// checks if the event should be processed by the current instance by verifying
-		// the resource consumer name and its data type is in the subscriber list, ensuring
-		// the event will be only processed when the consumer is subscribed to the current
-		// broker.
-		if subscriber.clusterName == clusterName && subscriber.dataType == evtDataType {
-			if err := subscriber.handler(ctx, subID, evt); err != nil {
-				return err
-			}
+	// Handlers can wait for a slow subscriber, so they must not run while the lock is held.
+	for subID, handler := range bkr.handlersFor(clusterName, evtDataType) {
+		if err := handler(ctx, subID, evt); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// handlersFor returns the handlers, keyed by subscriber ID, that are subscribed to the
+// data type for the cluster on this broker instance.
+func (bkr *GRPCBroker) handlersFor(clusterName string, dataType types.CloudEventsDataType) map[string]resourceHandler {
+	bkr.mu.RLock()
+	defer bkr.mu.RUnlock()
+
+	handlers := make(map[string]resourceHandler)
+	for subID, subscriber := range bkr.subscribers {
+		if subscriber.clusterName == clusterName && subscriber.dataType == dataType {
+			handlers[subID] = subscriber.handler
+		}
+	}
+	return handlers
 }
 
 // IsConsumerSubscribed returns true if the consumer is subscribed to the broker for resource spec.
