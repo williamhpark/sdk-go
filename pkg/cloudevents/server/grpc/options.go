@@ -31,6 +31,7 @@ type BrokerOptions struct {
 const (
 	defaultEventQueueSize     = 100
 	defaultHeartbeatQueueSize = 10
+	defaultSendTimeout        = 10 * time.Second
 )
 
 // NewBrokerOptions creates a new BrokerOptions with default values.
